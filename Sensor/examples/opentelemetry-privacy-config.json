@@ -1,0 +1,21 @@
+{
+  "endpoint": "http://localhost:4318/v1/logs",
+  "privacy": {
+    "body": {
+      "allow": [
+        ["source"],
+        ["chat_history", "tools", "tool_name"],
+        ["chat_history", "tools", "status"],
+        ["system_info", "system"],
+        ["status"],
+        ["counts", "events_emitted"]
+      ]
+    },
+    "attributes": {
+      "allow": [["adr.event.type"], ["adr.schema.version"], ["adr.sensor.status"]]
+    },
+    "resource": {
+      "allow": [["service.name"], ["service.version"]]
+    }
+  }
+}

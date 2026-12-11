@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import urlparse
 
+from .privacy import PrivacyPolicy, parse_privacy_policy
+
 MAX_CONFIG_SIZE = 1024 * 1024
 _CONFIG_KEYS = {
     "endpoint",
@@ -16,6 +18,7 @@ _CONFIG_KEYS = {
     "flush_timeout_seconds",
     "certificate_file",
     "gen_ai_attributes",
+    "privacy",
 }
 
 
@@ -34,6 +37,7 @@ class OpenTelemetryConfig:
     flush_timeout_seconds: float = 30.0
     certificate_file: Optional[str] = None
     gen_ai_attributes: bool = False
+    privacy: Optional[PrivacyPolicy] = None
 
 
 def load_opentelemetry_config(path: Path) -> OpenTelemetryConfig:
@@ -49,9 +53,11 @@ def load_opentelemetry_config(path: Path) -> OpenTelemetryConfig:
         raise OpenTelemetryConfigError(f"OpenTelemetry config exceeds {MAX_CONFIG_SIZE} bytes")
 
     try:
-        document = json.loads(raw)
+        document = json.loads(raw, object_pairs_hook=_unique_fields)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise OpenTelemetryConfigError(f"OpenTelemetry config is not valid JSON: {exc}") from exc
+    except RecursionError:
+        raise OpenTelemetryConfigError("OpenTelemetry config nesting is too deep") from None
 
     if not isinstance(document, dict):
         raise OpenTelemetryConfigError("OpenTelemetry config root must be an object")
@@ -90,6 +96,15 @@ def load_opentelemetry_config(path: Path) -> OpenTelemetryConfig:
     if not isinstance(gen_ai_attributes, bool):
         raise OpenTelemetryConfigError("OpenTelemetry gen_ai_attributes must be a boolean")
 
+    privacy = None
+    if "privacy" in document:
+        try:
+            privacy = parse_privacy_policy(document["privacy"])
+        except UnicodeError:
+            raise OpenTelemetryConfigError("OpenTelemetry privacy paths must be valid UTF-8") from None
+        except ValueError as exc:
+            raise OpenTelemetryConfigError(f"OpenTelemetry {exc}") from None
+
     return OpenTelemetryConfig(
         endpoint=endpoint,
         service_name=service_name,
@@ -98,7 +113,17 @@ def load_opentelemetry_config(path: Path) -> OpenTelemetryConfig:
         flush_timeout_seconds=flush_timeout_seconds,
         certificate_file=certificate_file,
         gen_ai_attributes=gen_ai_attributes,
+        privacy=privacy,
     )
+
+
+def _unique_fields(pairs: list) -> dict:
+    fields: dict = {}
+    for key, value in pairs:
+        if key in fields:
+            raise OpenTelemetryConfigError("OpenTelemetry config contains a duplicate field")
+        fields[key] = value
+    return fields
 
 
 def _required_string(document: dict, key: str) -> str:

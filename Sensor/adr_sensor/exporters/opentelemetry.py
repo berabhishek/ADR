@@ -11,6 +11,7 @@ from ..diagnostics import sanitize_health_record
 from ..schemas.agent_event_schema import AgentEvent
 from ..schemas.system_config_schema import SystemConfiguration
 from .config import OpenTelemetryConfig
+from .privacy import FieldProjector
 
 SCHEMA_VERSION = "1"
 _MAX_BATCH_SIZE = 512
@@ -32,6 +33,8 @@ class OpenTelemetryLogExporter:
         _processor_factory: Optional[Any] = None,
     ):
         _validate_credential_provider()
+        if config.privacy is not None:
+            _validate_privacy_environment()
         components = _load_opentelemetry_components()
         (
             logger_provider_cls,
@@ -48,9 +51,29 @@ class OpenTelemetryLogExporter:
             "host.name": host_identity.hostname(),
         }
         # OpenTelemetry semantic convention: lower-case OS family, e.g. "linux", "darwin", "windows".
-        if host_identity.host_os():
-            resource_attributes["os.type"] = host_identity.host_os().lower()
-        resource = resource_cls.create(resource_attributes)
+        host_os = host_identity.host_os()
+        if host_os:
+            resource_attributes["os.type"] = host_os.lower()
+        self._body_projector = None
+        self._attribute_projector = None
+        self._context = None
+        self._privacy_failed = False
+        if config.privacy is None:
+            resource = resource_cls.create(resource_attributes)
+        else:
+            from opentelemetry.context import Context
+            from opentelemetry.trace import INVALID_SPAN, set_span_in_context
+
+            # Construct directly so resource detectors and environment attributes
+            # cannot add fields after projection.
+            try:
+                self._body_projector = FieldProjector(config.privacy.body)
+                self._attribute_projector = FieldProjector(config.privacy.attributes)
+                resource = resource_cls(FieldProjector(config.privacy.resource).project(resource_attributes))
+            except Exception:
+                raise OpenTelemetryExportError("OpenTelemetry privacy resource preparation failed") from None
+            # The SDK falls back to the current context when given a falsy one.
+            self._context = set_span_in_context(INVALID_SPAN, Context())
         self._provider = logger_provider_cls(resource=resource)
 
         record_exporter = _log_record_exporter
@@ -60,10 +83,12 @@ class OpenTelemetryLogExporter:
                 certificate_file=config.certificate_file,
                 headers=config.headers,
                 timeout=config.timeout_seconds,
-                session=_create_otlp_session(),
+                session=_create_otlp_session(privacy=config.privacy is not None),
             )
 
-        self._record_exporter = _ExportStatusTracker(record_exporter, export_result_cls.SUCCESS)
+        self._record_exporter = _ExportStatusTracker(
+            record_exporter, export_result_cls, privacy=config.privacy is not None
+        )
 
         if _processor_factory is None:
             # Bound the queue explicitly instead of inheriting environment defaults.
@@ -156,10 +181,13 @@ class OpenTelemetryLogExporter:
                 try:
                     self._provider.shutdown()
                 except Exception as exc:
-                    raise OpenTelemetryExportError("OpenTelemetry exporter shutdown failed") from exc
+                    cause = exc if self._body_projector is None else None
+                    raise OpenTelemetryExportError("OpenTelemetry exporter shutdown failed") from cause
             self._check_delivery()
 
     def _check_delivery(self) -> None:
+        if self._privacy_failed:
+            raise OpenTelemetryExportError("OpenTelemetry privacy projection failed")
         if self._record_exporter.failed:
             raise OpenTelemetryExportError("the OTLP endpoint did not accept one or more log batches")
         exported_count = self._record_exporter.exported_count
@@ -173,7 +201,8 @@ class OpenTelemetryLogExporter:
         try:
             flushed = self._provider.force_flush(timeout_millis=self._flush_timeout_millis)
         except Exception as exc:
-            raise OpenTelemetryExportError("OpenTelemetry logs could not be flushed") from exc
+            cause = exc if self._body_projector is None else None
+            raise OpenTelemetryExportError("OpenTelemetry logs could not be flushed") from cause
         if not flushed:
             raise OpenTelemetryExportError(f"OpenTelemetry logs did not flush within {self._flush_timeout_millis} ms")
         self._check_delivery()
@@ -192,9 +221,19 @@ class OpenTelemetryLogExporter:
         with self._emit_lock:
             if self._closed:
                 raise OpenTelemetryExportError("OpenTelemetry exporter is already shut down")
+            if self._privacy_failed:
+                raise OpenTelemetryExportError("OpenTelemetry privacy projection failed")
+            if self._body_projector is not None and self._attribute_projector is not None:
+                try:
+                    body = self._body_projector.project(body)
+                    attributes = self._attribute_projector.project(attributes)
+                except Exception:
+                    self._privacy_failed = True
+                    raise OpenTelemetryExportError("OpenTelemetry privacy projection failed") from None
             self._logger.emit(
                 timestamp=_datetime_to_unix_nanos(timestamp),
                 observed_timestamp=time.time_ns(),
+                context=self._context,
                 severity_number=self._info_severity if severity_number is None else severity_number,
                 severity_text=severity_text,
                 body=body,
@@ -290,7 +329,19 @@ def _validate_credential_provider() -> None:
         )
 
 
-def _create_otlp_session() -> Any:
+def _validate_privacy_environment() -> None:
+    # The pinned SDK runs default resource discovery while importing its log
+    # classes, even though we supply our own resource to the logger provider.
+    detectors = os.environ.get("OTEL_EXPERIMENTAL_RESOURCE_DETECTORS", "")
+    if {value.strip() for value in detectors.split(",")} - {"", "otel"}:
+        raise OpenTelemetryExportError("OpenTelemetry privacy does not support experimental resource detectors")
+    attributes = os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "")
+    if attributes and any("=" not in entry for entry in attributes.split(",")):
+        # The SDK otherwise logs malformed entries verbatim during import.
+        raise OpenTelemetryExportError("OpenTelemetry privacy requires valid OTEL_RESOURCE_ATTRIBUTES")
+
+
+def _create_otlp_session(*, privacy: bool = False) -> Any:
     """Validate the collector acknowledgement before the SDK counts HTTP success.
 
     The pinned SDK treats any successful HTTP response as full batch success,
@@ -305,6 +356,9 @@ def _create_otlp_session() -> Any:
         if response.is_redirect:
             return response
         if not 200 <= response.status_code < 300:
+            if privacy:
+                # The SDK logs the reason phrase, which is collector-controlled.
+                response.reason = "HTTP export failed"
             # Requests follows real redirects; other 3xx responses are not OTLP
             # acknowledgements even though the SDK's Response.ok accepts them.
             if response.ok:
@@ -330,9 +384,10 @@ def _create_otlp_session() -> Any:
 class _ExportStatusTracker:
     """Count successful records and track failures the batch processor ignores."""
 
-    def __init__(self, exporter: Any, success_result: Any):
+    def __init__(self, exporter: Any, results: Any, *, privacy: bool = False):
         self._exporter = exporter
-        self._success_result = success_result
+        self._results = results
+        self._privacy = privacy
         self._failed = False
         self._exported_count = 0
         self._lock = threading.Lock()
@@ -353,10 +408,12 @@ class _ExportStatusTracker:
         except Exception:
             with self._lock:
                 self._failed = True
-            raise
+            if not self._privacy:
+                raise
+            return self._results.FAILURE
 
         with self._lock:
-            if result == self._success_result:
+            if result == self._results.SUCCESS:
                 self._exported_count += len(batch)
             else:
                 self._failed = True

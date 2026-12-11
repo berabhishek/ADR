@@ -38,6 +38,8 @@ class DeliveryCheckpoint:
         if not config.gen_ai_attributes:
             # Keep checkpoints from before this option existed valid when it is off.
             del config_fields["gen_ai_attributes"]
+        if config.privacy is None:
+            del config_fields["privacy"]
         destination = {
             "config": config_fields,
             "schema_version": SCHEMA_VERSION,

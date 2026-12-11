@@ -247,6 +247,12 @@ Examples:
             try:
                 exported_count = otel_exporter.export(otel_entries, system_config_data)
                 otel_exporter.export_diagnostics(observer.get_diagnostic_records())
+            except OpenTelemetryExportError:
+                raise
+            except Exception:
+                if otel_config.privacy is None:
+                    raise
+                raise OpenTelemetryExportError("OpenTelemetry privacy record preparation failed") from None
             finally:
                 otel_exporter.shutdown()
             if delivery_checkpoint is not None:

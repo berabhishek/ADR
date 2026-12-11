@@ -413,17 +413,17 @@ required by the receiver. `headers` can contain authentication headers. An
 optional `certificate_file` names a PEM certificate bundle; relative paths are
 resolved from the configuration file's directory.
 
-Each `AgentEvent` is sent as an `adr.agent.session` OpenTelemetry LogRecord. Its
-body is the complete dictionary returned by `AgentEvent.get_non_null_fields()`,
-the same content written to JSON/JSONL today. The OpenTelemetry exporter applies
-no redaction or field projection, so prompts, responses, tool arguments, tool
-results, usernames, hostnames, and local paths can be transmitted. Any
-normalization already performed by a source parser still applies.
+Each `AgentEvent` is sent as an `adr.agent.session` OpenTelemetry LogRecord.
+By default, the body is the complete dictionary returned by
+`AgentEvent.get_non_null_fields()`, the same content written to JSON/JSONL.
+This can include prompts, responses, tool arguments, tool results, usernames,
+hostnames, and local paths. Use the optional OTLP privacy policy to limit these
+exports.
 
 Set `"gen_ai_attributes": true` to also add OpenTelemetry GenAI semantic-convention
 attributes to `adr.agent.session` records. The option is off by default because the
-GenAI conventions are still in development status. The body and all `adr.*`
-attributes, including `adr.session.id`, are unchanged. Enabling it is a destination
+GenAI conventions are still in development status. The mapping leaves the body and all `adr.*`
+attributes, including `adr.session.id`, intact before privacy projection. Enabling it is a destination
 change and resends sessions once.
 
 `gen_ai.agent.name` is the source (same value as `adr.source`).
@@ -449,6 +449,52 @@ joined with the telemetry that harness reports itself. Each parser builds
 a `session_id` without the expected prefix, a Claude subagent without a parent
 session, or a Claude Desktop session without `cliSessionId`. It is never derived
 from `adr.session.id`. New parsers need a row in this table.
+
+#### Endpoint-side privacy policy
+
+Add a `privacy` object to project fields before OTLP enqueueing. Start with
+[`examples/opentelemetry-privacy-config.json`](examples/opentelemetry-privacy-config.json).
+It keeps selected tool names, event labels and health counts. The same body and
+attribute rules apply to session, system-configuration and health records.
+
+- `body`, `attributes` and `resource` are independent. An omitted section or
+  `"allow": []` emits no fields for that section. Omitting the entire `privacy`
+  setting preserves legacy exports and delivery checkpoints.
+- Each entry in `allow` or `exclude` is an array of 1–32 literal, case-sensitive
+  keys. `["adr.session.id"]` names one attribute. The path
+  `["chat_history", "tools", "tool_name"]` projects each matching tool inside
+  each message. Traversal applies to every array element without indices or
+  wildcard syntax. Relative order is preserved, but elements without matches
+  can be removed.
+- A terminal path selects the whole field, including any descendants.
+  Exclusions win. For example, `{"allow":[["token_usage"]],
+  "exclude":[["token_usage","provider_details"]]}` keeps token usage with that
+  nested field removed. A section containing only a non-empty `exclude` list
+  retains other fields, including newly introduced fields. If an intermediate
+  path expects children and encounters a scalar, the scalar is removed.
+- Configure duplicate representations independently. For example, a session
+  ID may occur in the body, `adr.session.id` and `gen_ai.conversation.id`.
+  The resource policy applies to `service.name`, `service.version`,
+  `host.name` and `os.type` when available. SDK resource discovery,
+  `OTEL_RESOURCE_ATTRIBUTES` and ambient trace and span IDs are excluded in
+  privacy mode. Event names, timestamps, severity and Sensor scope still travel.
+  The pinned SDK runs default discovery at import time. Privacy mode rejects
+  experimental detectors and malformed `OTEL_RESOURCE_ATTRIBUTES` before
+  loading the SDK.
+
+Invalid policy configuration or a projection failure surfaces an export error.
+The exporter never submits the original record as a fallback. Safe records
+accepted before a failure can be retried on the next run. The Sensor does not
+advance the checkpoint after a failed run. Changing the policy selects a
+different destination checkpoint.
+
+Review retained values and subtrees before deployment. Field rules cannot
+recognize secrets inside retained strings, and removal of prompts, tool
+arguments, timestamps in the body or correlation keys may affect detection.
+The policy covers Sensor OTLP log fields. Local captures, runtime logs and
+HTTP transport settings such as headers are outside this policy.
+
+#### Delivery
 
 System-configuration records are sent as `adr.system.configuration` logs on each
 run. Sensor health logs are also sent on every run, even when all session snapshots
